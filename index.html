@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta name="theme-color" content="#1D9E75"/>
+  <title>RFF Timeclock</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #f0f0ee; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; color: #1a1a1a; -webkit-font-smoothing: antialiased; }
+    input, select, textarea, button { font-family: inherit; font-size: inherit; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-thumb { background: #ccc; border-radius: 4px; }
+    #root { height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React + Babel (no build step needed) -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+
+// ── constants ────────────────────────────────────────────────
+const APP_VERSION = "1.0.7";
+const APP_NAME    = "RFF Timeclock";
+const ROLE_LEVEL  = { worker:1, team_lead:2, manager:3, admin:4 };
+const ROLE_COLORS = { admin:"purple", manager:"blue", team_lead:"amber", worker:"green" };
+const palette     = ["#7F77DD","#1D9E75","#D85A30","#378ADD","#639922","#BA7517"];
+const C = {
+  purple:{ bg:"#7F77DD18", text:"#3C3489", border:"#7F77DD44" },
+  blue:  { bg:"#378ADD18", text:"#185FA5", border:"#378ADD44" },
+  amber: { bg:"#BA751718", text:"#633806", border:"#BA751744" },
+  green: { bg:"#1D9E7518", text:"#0F6E56", border:"#1D9E7544" },
+  red:   { bg:"#D85A3018", text:"#993C1D", border:"#D85A3044" },
+  gray:  { bg:"#88878018", text:"#444441", border:"#88878044" },
+};
+
+function getDeviceId() {
+  let id = localStorage.getItem("rff_did");
+  if (!id) { id = "DEV-" + Math.random().toString(36).slice(2,10).toUpperCase(); localStorage.setItem("rff_did", id); }
+  return id;
+}
+const DEVICE_ID = getDeviceId();
+
+// ── pay period helpers ────────────────────────────────────────
+function startOfWeek(d) {
+  const r=new Date(d); r.setHours(0,0,0,0);
+  const day=r.getDay(); r.setDate(r.getDate()+(day===0?-6:1-day)); return r;
+}
+function endOfDay(d){ const r=new Date(d); r.setHours(23,59,59,999); return r; }
+function addDays(d,n){ const r=new Date(d); r.setDate(r.getDate()+n); return r; }
+function fmtDate(d){ return d.toLocaleDateString("en-AU",{day:"2-digit",month:"short",year:"numeric"}); }
+
+function getPayPeriods() {
+  const today=new Date(), tw=startOfWeek(today), lw=addDays(tw,-7);
+  const anchor=new Date("2025-01-06");
+  const wks=Math.floor((tw-anchor)/86400000/7);
+  const fs=addDays(anchor,Math.floor(wks/2)*14), pfs=addDays(fs,-14);
+  return [
+    {id:"thisWeek",     label:"This week",      from:tw,  to:endOfDay(addDays(tw,6))},
+    {id:"lastWeek",     label:"Last week",       from:lw,  to:endOfDay(addDays(lw,6))},
+    {id:"thisFortnight",label:"This fortnight",  from:fs,  to:endOfDay(addDays(fs,13))},
+    {id:"lastFortnight",label:"Last fortnight",  from:pfs, to:endOfDay(addDays(pfs,13))},
+    {id:"custom",       label:"Custom range",    from:null,to:null},
+    {id:"all",          label:"All time",        from:null,to:null},
+  ];
+}
+
+// ── seed data ─────────────────────────────────────────────────
+const INIT_FARMS=[
+  {id:"f1",name:"Sunrise Berry Farm",address:"123 Farm Rd, Mildura VIC",lat:-34.18,lng:142.16,geofence:500,tz:"Australia/Melbourne",active:true},
+  {id:"f2",name:"Valley Orchards",address:"88 Orchard Ln, Shepparton VIC",lat:-36.38,lng:145.39,geofence:400,tz:"Australia/Melbourne",active:true},
+  {id:"f3",name:"Green Ridge Station",address:"14 Ridge Way, Robinvale VIC",lat:-34.59,lng:142.77,geofence:600,tz:"Australia/Melbourne",active:true},
+];
+const INIT_BLOCKS=[
+  {id:"b1",farmId:"f1",name:"Block A – Strawberry",parent:"",active:true},
+  {id:"b2",farmId:"f1",name:"Block B – Blueberry",parent:"",active:true},
+  {id:"b3",farmId:"f1",name:"Block C – Raspberry",parent:"",active:true},
+  {id:"b4",farmId:"f2",name:"Orchard 1 – Apple",parent:"",active:true},
+  {id:"b5",farmId:"f2",name:"Orchard 2 – Pear",parent:"",active:true},
+  {id:"b6",farmId:"f3",name:"Paddock North",parent:"",active:true},
+  {id:"b7",farmId:"f3",name:"Greenhouse 1",parent:"",active:true},
+];
+const INIT_ROLES=[
+  {id:"r1",name:"Picker",desc:"Harvest picking",active:true},
+  {id:"r2",name:"Supervisor",desc:"Team supervision",active:true},
+  {id:"r3",name:"Driver",desc:"Transport & logistics",active:true},
+  {id:"r4",name:"Irrigation",desc:"Water management",active:true},
+  {id:"r5",name:"Packing",desc:"Post-harvest packing",active:true},
+  {id:"r6",name:"Pruning",desc:"Vine/tree pruning",active:true},
+];
+const INIT_TEAMS=[
+  {id:"t1",name:"Team Alpha",farmId:"f1",active:true},
+  {id:"t2",name:"Team Beta",farmId:"f2",active:true},
+  {id:"t3",name:"Team Gamma",farmId:"f3",active:true},
+];
+const INIT_LABOUR=[
+  {id:"lh1",name:"Direct Hire",abn:"",contact:"",active:true},
+  {id:"lh2",name:"AgriStaff Pty Ltd",abn:"12 345 678 901",contact:"info@agristaff.com.au",active:true},
+  {id:"lh3",name:"Harvest Labour Co",abn:"98 765 432 109",contact:"hr@harvestlabour.com",active:true},
+  {id:"lh4",name:"Green Hands Agency",abn:"55 111 222 333",contact:"ops@greenhands.com.au",active:true},
+];
+const INIT_EMPLOYEES=[
+  {id:"EMP001",name:"Alice Chen",initials:"AC",userId:"u1",role:"admin",team:"t1",farmId:"f1",pay:32,mobile:"+61 411 001 001",email:"alice@rff.com.au",dob:"12 Mar 1985",labourHireId:"lh1",contract:"Full-time",tz:"Australia/Melbourne",active:true},
+  {id:"EMP002",name:"Bob Marley",initials:"BM",userId:"u2",role:"manager",team:"t2",farmId:"f1",pay:28,mobile:"+61 411 002 002",email:"bob@rff.com.au",dob:"22 Jul 1988",labourHireId:"lh1",contract:"Full-time",tz:"Australia/Melbourne",active:true},
+  {id:"EMP003",name:"Carol Lee",initials:"CL",userId:"u3",role:"team_lead",team:"t1",farmId:"f1",pay:26,mobile:"+61 411 003 003",email:"carol@rff.com.au",dob:"05 Jan 1992",labourHireId:"lh2",contract:"Casual",tz:"Australia/Melbourne",active:true},
+  {id:"EMP004",name:"Dave Singh",initials:"DS",userId:"u4",role:"worker",team:"t1",farmId:"f1",pay:24,mobile:"+61 411 004 004",email:"dave@rff.com.au",dob:"18 Sep 1995",labourHireId:"lh3",contract:"Casual",tz:"Australia/Melbourne",active:true},
+  {id:"EMP005",name:"Eva Nguyen",initials:"EN",userId:"u5",role:"worker",team:"t1",farmId:"f1",pay:24,mobile:"+61 411 005 005",email:"eva@rff.com.au",dob:"30 Nov 1997",labourHireId:"lh4",contract:"Casual",tz:"Australia/Melbourne",active:true},
+  {id:"EMP006",name:"Frank O'Brien",initials:"FO",userId:"u6",role:"worker",team:"t2",farmId:"f2",pay:24,mobile:"+61 411 006 006",email:"frank@rff.com.au",dob:"14 Feb 1993",labourHireId:"lh3",contract:"Casual",tz:"Australia/Melbourne",active:true},
+];
+const INIT_USERS=[
+  {id:"u1",empId:"EMP001",name:"Alice Chen",initials:"AC",role:"admin",teamId:"t1",qr:"RFF-QR-u1",magicToken:"MLT-alice-001"},
+  {id:"u2",empId:"EMP002",name:"Bob Marley",initials:"BM",role:"manager",teamId:null,qr:"RFF-QR-u2",magicToken:"MLT-bob-002"},
+  {id:"u3",empId:"EMP003",name:"Carol Lee",initials:"CL",role:"team_lead",teamId:"t1",qr:"RFF-QR-u3",magicToken:"MLT-carol-003"},
+  {id:"u4",empId:"EMP004",name:"Dave Singh",initials:"DS",role:"worker",teamId:"t1",qr:"RFF-QR-u4",magicToken:"MLT-dave-004"},
+  {id:"u5",empId:"EMP005",name:"Eva Nguyen",initials:"EN",role:"worker",teamId:"t1",qr:"RFF-QR-u5",magicToken:"MLT-eva-005"},
+  {id:"u6",empId:"EMP006",name:"Frank O'Brien",initials:"FO",role:"worker",teamId:"t2",qr:"RFF-QR-u6",magicToken:"MLT-frank-006"},
+];
+const INIT_FIELD_RULES={block:false,team:false,workOrder:false,notes:false,labourHireOverride:false};
+
+// ── primitives ────────────────────────────────────────────────
+function Avatar({initials,idx,size=36}){
+  const c=palette[idx%palette.length];
+  return <div style={{width:size,height:size,borderRadius:"50%",background:c+"18",border:`1.5px solid ${c}33`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:Math.round(size*.33),fontWeight:500,color:c,flexShrink:0}}>{initials}</div>;
+}
+function Chip({color="gray",children}){
+  const s=C[color]||C.gray;
+  return <span style={{background:s.bg,color:s.text,border:`0.5px solid ${s.border}`,borderRadius:20,fontSize:11,fontWeight:500,padding:"2px 9px",whiteSpace:"nowrap",display:"inline-block"}}>{children}</span>;
+}
+function PrimaryBtn({onClick,disabled,children,style={}}){
+  return <button onClick={onClick} disabled={disabled} style={{padding:"10px 18px",borderRadius:9,border:"none",background:disabled?"#bbb":"#1D9E75",color:"#fff",fontSize:13,fontWeight:500,cursor:disabled?"not-allowed":"pointer",...style}}>{children}</button>;
+}
+function GhostBtn({onClick,children,danger,small,style={}}){
+  return <button onClick={onClick} style={{padding:small?"5px 10px":"8px 14px",borderRadius:8,border:`0.5px solid ${danger?"#D85A3044":"#88888844"}`,background:danger?"#D85A3008":"transparent",color:danger?"#993C1D":"#1a1a1a",fontSize:small?11:13,cursor:"pointer",...style}}>{children}</button>;
+}
+function StatCard({label,value,sub,color="gray"}){
+  const s=C[color]||C.gray;
+  return <div style={{background:s.bg,border:`0.5px solid ${s.border}`,borderRadius:11,padding:"13px 14px",flex:1,minWidth:0}}>
+    <div style={{fontSize:10,color:s.text,marginBottom:3,fontWeight:500,textTransform:"uppercase",letterSpacing:"0.04em"}}>{label}</div>
+    <div style={{fontSize:20,fontWeight:500,color:s.text,lineHeight:1}}>{value}</div>
+    {sub&&<div style={{fontSize:11,color:s.text,marginTop:3,opacity:.7}}>{sub}</div>}
+  </div>;
+}
+function Label({children,required}){
+  return <div style={{fontSize:12,color:"#666",marginBottom:3}}>{children}{required&&<span style={{color:"#D85A30"}}> *</span>}</div>;
+}
+function Input({value,onChange,placeholder,type="text",readOnly,style={}}){
+  return <input value={value??""} onChange={e=>onChange&&onChange(e.target.value)} placeholder={placeholder} type={type} readOnly={readOnly}
+    style={{width:"100%",padding:"9px 11px",borderRadius:9,border:"0.5px solid #ccc",background:readOnly?"#f5f5f5":"#fafafa",fontSize:13,boxSizing:"border-box",opacity:readOnly?.7:1,...style}}/>;
+}
+function Sel({value,onChange,opts,style={}}){
+  return <select value={value??""} onChange={e=>onChange(e.target.value)}
+    style={{width:"100%",padding:"9px 11px",borderRadius:9,border:"0.5px solid #ccc",background:"#fafafa",fontSize:13,...style}}>
+    <option value="">— select —</option>
+    {opts.map(o=><option key={o.value??o} value={o.value??o}>{o.label??o}</option>)}
+  </select>;
+}
+function Toggle({value,onChange,label}){
+  return <label style={{display:"flex",alignItems:"center",gap:8,cursor:"pointer",userSelect:"none",fontSize:13}}>
+    <div onClick={()=>onChange(!value)} style={{width:36,height:20,borderRadius:10,background:value?"#1D9E75":"#ccc",position:"relative",transition:"background .2s",flexShrink:0,cursor:"pointer"}}>
+      <div style={{position:"absolute",top:2,left:value?16:2,width:16,height:16,borderRadius:"50%",background:"#fff",transition:"left .2s"}}/>
+    </div>
+    <span>{label}</span>
+  </label>;
+}
+function GPSBanner({gps,onRetry}){
+  if(gps.status==="ready") return <div style={{display:"flex",alignItems:"center",gap:6,padding:"5px 16px",background:"#1D9E7510",borderBottom:"0.5px solid #1D9E7528",fontSize:11,color:"#0F6E56"}}><span style={{fontSize:8}}>●</span><span>GPS · {gps.coords.lat}, {gps.coords.lng} · ±{gps.coords.accuracy}m</span></div>;
+  if(gps.status==="loading") return <div style={{padding:"5px 16px",background:"#BA751710",borderBottom:"0.5px solid #BA751728",fontSize:11,color:"#633806"}}>Acquiring GPS…</div>;
+  return <div style={{padding:"6px 16px",background:"#D85A3010",borderBottom:"0.5px solid #D85A3028",fontSize:11,color:"#993C1D",display:"flex",gap:8}}><span>⚠ GPS unavailable — clock-in blocked</span><button onClick={onRetry} style={{background:"none",border:"none",color:"#993C1D",textDecoration:"underline",cursor:"pointer",fontSize:11,padding:0,marginLeft:"auto"}}>Retry</button></div>;
+}
+function canActFor(actor,empId,employees){
+  const emp=employees.find(e=>e.id===empId);
+  if(!emp) return false;
+  if(actor.role==="admin"||actor.role==="manager") return true;
+  if(actor.role==="team_lead") return actor.teamId===emp.team;
+  return actor.empId===empId;
+}
+function fmt(d){return d?d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}):"—";}
+function durStr(m){if(!m&&m!==0)return"—";const h=Math.floor(m/60);return h>0?`${h}h ${m%60}m`:`${m}m`;}
+function calcPay(mins,rate){return+(((mins||0)/60)*(rate||0)).toFixed(2);}
+
+function useGPS(){
+  const [state,setState]=useState({status:"idle",coords:null,error:null});
+  const acquire=useCallback(()=>{
+    setState(s=>({...s,status:"loading",error:null}));
+    setTimeout(()=>setState({status:"ready",coords:{lat:+((-37.8136+(Math.random()-.5)*.01).toFixed(6)),lng:+((144.9631+(Math.random()-.5)*.01).toFixed(6)),accuracy:Math.round(4+Math.random()*12)},error:null}),1200);
+  },[]);
+  return {...state,acquire};
+}
+
+function QRDisplay({value,size=120}){
+  const hash=[...value].reduce((a,c)=>((a<<5)-a+c.charCodeAt(0))|0,0);
+  const N=13,px=Math.floor(size/N),cells=[];
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++){
+    const corner=(r<4&&c<4)||(r<4&&c>=N-4)||(r>=N-4&&c<4);
+    const bit=corner?(r===0||r===3||c===0||c===3?1:r===1||r===2||c===1||c===2?0:1):((hash^(r*13)^(c*7))&1);
+    if(bit) cells.push([r,c]);
+  }
+  const W=N*px;
+  return <div style={{display:"inline-block",background:"#fff",padding:10,borderRadius:10,border:"0.5px solid #ddd"}}>
+    <svg width={W} height={W} viewBox={`0 0 ${W} ${W}`} style={{display:"block"}}>
+      {cells.map(([r,c])=><rect key={`${r}-${c}`} x={c*px} y={r*px} width={px} height={px} fill="#1a1a1a"/>)}
+    </svg>
+  </div>;
+}
+
+// ── Login ─────────────────────────────────────────────────────
+function Login({onLogin,users,employees}){
+  const [mode,setMode]=useState("main");
+  const [selId,setSel]=useState("u1");
+  const [scanVal,setScan]=useState("");
+  const [scanErr,setScanErr]=useState("");
+  const [magicEmail,setMagicEmail]=useState("");
+  const [magicErr,setMagicErr]=useState("");
+  const [magicToken,setMagicToken]=useState("");
+  const [sentTo,setSentTo]=useState("");
+
+  function tryQR(){const u=users.find(x=>x.qr===scanVal.trim()||x.magicToken===scanVal.trim());u?onLogin(u):setScanErr("Code not recognised.");}
+  function sendMagic(){
+    const emp=employees.find(e=>e.email.toLowerCase()===magicEmail.toLowerCase().trim());
+    if(!emp){setMagicErr("No account found.");return;}
+    const u=users.find(x=>x.empId===emp.id);
+    if(!u){setMagicErr("No login linked to this email.");return;}
+    setSentTo(magicEmail.trim());setMagicToken(u.magicToken);setMode("sent");
+  }
+  function useToken(){const u=users.find(x=>x.magicToken===magicToken.trim());u?onLogin(u):setMagicErr("Token invalid.");}
+
+  if(mode==="sent") return <div style={{padding:28}}>
+    <div style={{textAlign:"center",marginBottom:24}}>
+      <div style={{fontSize:40,marginBottom:10}}>✉</div>
+      <div style={{fontSize:17,fontWeight:500,marginBottom:6}}>Check your email</div>
+      <div style={{fontSize:13,color:"#666",lineHeight:1.6}}>Link sent to <strong>{sentTo}</strong></div>
+    </div>
+    <div style={{background:"#f5f5f5",borderRadius:10,padding:14,marginBottom:14,fontSize:12}}>
+      <div style={{fontWeight:500,marginBottom:4}}>Demo token (simulated)</div>
+      <div style={{fontFamily:"monospace",marginBottom:6}}>{magicToken}</div>
+    </div>
+    <Label>Paste token</Label>
+    <Input value={magicToken} onChange={setMagicToken}/>
+    {magicErr&&<div style={{fontSize:12,color:"#993C1D",margin:"6px 0"}}>{magicErr}</div>}
+    <PrimaryBtn onClick={useToken} style={{width:"100%",marginTop:10}}>Sign In</PrimaryBtn>
+    <div style={{textAlign:"center",marginTop:12}}><button onClick={()=>setMode("main")} style={{background:"none",border:"none",color:"#666",cursor:"pointer",fontSize:13}}>← Back</button></div>
+  </div>;
+
+  if(mode==="magic") return <div style={{padding:28}}>
+    <button onClick={()=>setMode("main")} style={{background:"none",border:"none",color:"#666",cursor:"pointer",marginBottom:18,fontSize:13}}>← Back</button>
+    <div style={{fontSize:17,fontWeight:500,marginBottom:16}}>Sign in with email</div>
+    <div style={{background:"#f5f5f5",borderRadius:9,padding:"10px 14px",marginBottom:14,fontSize:11,color:"#666"}}>
+      <div style={{fontWeight:500,marginBottom:3}}>Demo emails</div>
+      {employees.map(e=><div key={e.id}>{e.email}</div>)}
+    </div>
+    <Label>Work email</Label>
+    <Input value={magicEmail} onChange={v=>{setMagicEmail(v);setMagicErr("");}} placeholder="you@rff.com.au" type="email"/>
+    {magicErr&&<div style={{fontSize:12,color:"#993C1D",margin:"6px 0"}}>{magicErr}</div>}
+    <PrimaryBtn onClick={sendMagic} style={{width:"100%",marginTop:10,padding:13}}>Send Sign-In Link ✉</PrimaryBtn>
+  </div>;
+
+  if(mode==="qr") return <div style={{padding:28}}>
+    <button onClick={()=>setMode("main")} style={{background:"none",border:"none",color:"#666",cursor:"pointer",marginBottom:18,fontSize:13}}>← Back</button>
+    <div style={{fontSize:17,fontWeight:500,marginBottom:16}}>Scan QR code</div>
+    <div style={{background:"#f5f5f5",borderRadius:12,padding:28,textAlign:"center",marginBottom:14,border:"1.5px dashed #ccc"}}>
+      <div style={{fontSize:44,marginBottom:6}}>▦</div>
+      <div style={{fontSize:12,color:"#888"}}>Camera · jsQR in production</div>
+    </div>
+    <Label>Or enter code</Label>
+    <Input value={scanVal} onChange={v=>{setScan(v);setScanErr("");}} placeholder="RFF-QR-u4 or MLT-…"/>
+    {scanErr&&<div style={{fontSize:12,color:"#993C1D",margin:"6px 0"}}>{scanErr}</div>}
+    <PrimaryBtn onClick={tryQR} style={{width:"100%",marginTop:10}}>Log In</PrimaryBtn>
+    <div style={{marginTop:12,padding:10,background:"#f5f5f5",borderRadius:8,fontSize:11,color:"#666"}}>
+      <div style={{fontWeight:500,marginBottom:3}}>Demo codes</div>
+      {users.map(u=><div key={u.id}>{u.name}: <span style={{fontFamily:"monospace"}}>{u.qr}</span></div>)}
+    </div>
+  </div>;
+
+  return <div style={{padding:32,paddingTop:48}}>
+    <div style={{marginBottom:32}}>
+      <div style={{fontSize:26,fontWeight:500,letterSpacing:"-0.5px",marginBottom:4}}>{APP_NAME}</div>
+      <div style={{fontSize:13,color:"#666"}}>Farm workforce management</div>
+    </div>
+    <PrimaryBtn onClick={()=>setMode("qr")} style={{width:"100%",padding:14,fontSize:15,marginBottom:10,borderRadius:12}}>▦  Scan QR Code</PrimaryBtn>
+    <GhostBtn onClick={()=>setMode("magic")} style={{width:"100%",padding:13,fontSize:14,marginBottom:20,textAlign:"center"}}>✉  Sign in with Email Link</GhostBtn>
+    <div style={{display:"flex",alignItems:"center",gap:10,margin:"0 0 14px"}}>
+      <div style={{flex:1,height:"0.5px",background:"#ddd"}}/>
+      <span style={{fontSize:11,color:"#999"}}>or demo user</span>
+      <div style={{flex:1,height:"0.5px",background:"#ddd"}}/>
+    </div>
+    <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:16}}>
+      {users.map(u=><div key={u.id} onClick={()=>setSel(u.id)} style={{display:"flex",alignItems:"center",gap:12,padding:"10px 14px",borderRadius:10,border:`0.5px solid ${selId===u.id?"#1D9E7566":"#ddd"}`,cursor:"pointer",background:selId===u.id?"#1D9E7508":"#fff"}}>
+        <Avatar initials={u.initials} idx={users.indexOf(u)}/>
+        <div style={{flex:1}}><div style={{fontWeight:500,fontSize:14}}>{u.name}</div><div style={{fontSize:11,color:"#888"}}>{u.empId}</div></div>
+        <Chip color={ROLE_COLORS[u.role]}>{u.role.replace("_"," ")}</Chip>
+      </div>)}
+    </div>
+    <GhostBtn onClick={()=>onLogin(users.find(u=>u.id===selId))} style={{width:"100%",padding:11}}>Sign In as Demo User</GhostBtn>
+    <div style={{marginTop:18,textAlign:"center",fontSize:11,color:"#999",fontFamily:"monospace"}}>v{APP_VERSION} · {DEVICE_ID}</div>
+  </div>;
+}
+
+// ── Clock Tab ─────────────────────────────────────────────────
+function ClockTab({actor,entries,setEntries,gps,retryGps,farms,blocks,roles,teams,labour,employees,fieldRules}){
+  const [step,setStep]=useState("list");
+  const [selEmp,setSel]=useState(null);
+  const [form,setForm]=useState({});
+  const [errors,setErrors]=useState({});
+  const [tick,setTick]=useState(new Date());
+  useEffect(()=>{const t=setInterval(()=>setTick(new Date()),1000);return()=>clearInterval(t);},[]);
+  const visibleEmps=employees.filter(e=>canActFor(actor,e.id,employees)&&e.active);
+  const canClockOthers=ROLE_LEVEL[actor.role]>=2;
+  function setF(k,v){setForm(f=>({...f,[k]:v}));setErrors(e=>({...e,[k]:null}));}
+  function openForm(emp){
+    const ef=employees.find(e=>e.id===emp.id);
+    setForm({farmId:"",blockId:"",teamId:"",roleId:"",labourHireId:ef?.labourHireId||"",workOrder:"",notes:""});
+    setSel(emp);setStep("form");
+  }
+  function clockIn(){
+    const errs={};
+    if(!form.farmId) errs.farmId="Required";
+    if(!form.roleId) errs.roleId="Required";
+    if(fieldRules.block&&!form.blockId) errs.blockId="Required";
+    if(fieldRules.team&&!form.teamId) errs.teamId="Required";
+    if(fieldRules.workOrder&&!form.workOrder) errs.workOrder="Required";
+    if(fieldRules.notes&&!form.notes) errs.notes="Required";
+    if(gps.status!=="ready") errs.gps="GPS required";
+    if(Object.keys(errs).length){setErrors(errs);return;}
+    const ef=employees.find(e=>e.id===selEmp.id);
+    const farm=farms.find(f=>f.id===form.farmId);
+    const role=roles.find(r=>r.id===form.roleId);
+    const team=teams.find(t=>t.id===form.teamId);
+    const block=blocks.find(b=>b.id===form.blockId);
+    const lhId=form.labourHireId||ef?.labourHireId||"lh1";
+    const lh=labour.find(l=>l.id===lhId);
+    setEntries(prev=>[{
+      id:Date.now(),empId:selEmp.id,empName:selEmp.name,empInitials:selEmp.initials,
+      farmId:form.farmId,farm:farm?.name||"",blockId:form.blockId,block:block?.name||"—",
+      teamId:form.teamId,team:team?.name||"",roleId:form.roleId,role:role?.name||"",
+      labourHireId:lhId,labourHire:lh?.name||"",workOrder:form.workOrder,notes:form.notes,
+      start:new Date(),stop:null,gpsIn:{...gps.coords},gpsOut:null,
+      payRate:ef?.pay||0,clockedInBy:actor.empId!==selEmp.id?actor.name:null,
+      deviceId:DEVICE_ID,appVersion:APP_VERSION,status:"pending",approvedBy:null,breakMins:0,
+    },...prev]);
+    setStep("done");
+  }
+  function clockOut(entryId){
+    if(gps.status!=="ready"){alert("GPS required.");return;}
+    setEntries(prev=>prev.map(e=>{
+      if(e.id!==entryId)return e;
+      const stop=new Date(),mins=Math.round((stop-e.start)/60000);
+      return {...e,stop,durationMins:mins,timePay:calcPay(mins-e.breakMins,e.payRate),gpsOut:{...gps.coords}};
+    }));
+  }
+  function reset(){setStep("list");setSel(null);setErrors({});}
+  const farmBlocks=blocks.filter(b=>b.farmId===form.farmId&&b.active);
+  const empLH=labour.find(l=>l.id===employees.find(e=>e.id===selEmp?.id)?.labourHireId);
+
+  if(step==="done") return <div style={{padding:32,textAlign:"center"}}>
+    <div style={{width:58,height:58,borderRadius:"50%",background:"#1D9E7518",border:"1.5px solid #1D9E7544",display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto 14px",fontSize:24,color:"#1D9E75"}}>✓</div>
+    <div style={{fontSize:18,fontWeight:500,marginBottom:6}}>Clocked In</div>
+    <div style={{fontSize:13,color:"#666",marginBottom:4}}>{selEmp?.name} · {farms.find(f=>f.id===form.farmId)?.name}</div>
+    <div style={{fontSize:12,color:"#888",marginBottom:20}}>📍 {gps.coords?.lat}, {gps.coords?.lng}</div>
+    <GhostBtn onClick={reset}>Done</GhostBtn>
+  </div>;
+
+  if(step==="form") return <div style={{padding:16}}>
+    <button onClick={()=>setStep("list")} style={{background:"none",border:"none",color:"#666",cursor:"pointer",marginBottom:14,fontSize:13}}>← Back</button>
+    <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16}}>
+      <Avatar initials={selEmp.initials} idx={INIT_EMPLOYEES.indexOf(employees.find(e=>e.id===selEmp.id))} size={42}/>
+      <div>
+        <div style={{fontWeight:500,fontSize:15}}>{selEmp.name}</div>
+        <div style={{fontSize:12,color:"#888"}}>{selEmp.id} · Labour: {empLH?.name||"Direct Hire"}</div>
+      </div>
+    </div>
+    {gps.status==="ready"
+      ?<div style={{display:"flex",gap:6,alignItems:"center",padding:"7px 12px",background:"#1D9E7510",border:"0.5px solid #1D9E7530",borderRadius:9,marginBottom:14,fontSize:12,color:"#0F6E56"}}>📍 {gps.coords.lat}, {gps.coords.lng} · ±{gps.coords.accuracy}m</div>
+      :<div style={{padding:"10px 14px",background:"#D85A3010",border:"0.5px solid #D85A3030",borderRadius:9,marginBottom:14}}>
+        <div style={{fontSize:13,fontWeight:500,color:"#993C1D",marginBottom:4}}>GPS required to clock in</div>
+        <button onClick={retryGps} style={{background:"none",border:"none",color:"#993C1D",textDecoration:"underline",cursor:"pointer",fontSize:12,padding:0}}>Retry GPS</button>
+      </div>}
+    {[
+      {lbl:"Farm",req:true,key:"farmId",opts:farms.filter(f=>f.active).map(f=>({value:f.id,label:f.name}))},
+      {lbl:"Block",req:fieldRules.block,key:"blockId",opts:farmBlocks.map(b=>({value:b.id,label:b.name}))},
+      {lbl:"Team",req:fieldRules.team,key:"teamId",opts:teams.filter(t=>t.active).map(t=>({value:t.id,label:t.name}))},
+      {lbl:"Work Role",req:true,key:"roleId",opts:roles.filter(r=>r.active).map(r=>({value:r.id,label:r.name}))},
+    ].map(({lbl,req,key,opts})=><div key={key} style={{marginBottom:10}}>
+      <Label required={req}>{lbl}</Label>
+      <Sel value={form[key]} onChange={v=>setF(key,v)} opts={opts}/>
+      {errors[key]&&<div style={{fontSize:11,color:"#993C1D",marginTop:2}}>{errors[key]}</div>}
+    </div>)}
+    <div style={{marginBottom:10}}>
+      <Label required={fieldRules.labourHireOverride}>Labour Hire{!fieldRules.labourHireOverride&&" (from staff record)"}</Label>
+      {fieldRules.labourHireOverride
+        ?<Sel value={form.labourHireId} onChange={v=>setF("labourHireId",v)} opts={labour.filter(l=>l.active).map(l=>({value:l.id,label:l.name}))}/>
+        :<div style={{padding:"9px 11px",borderRadius:9,border:"0.5px solid #ddd",background:"#f5f5f5",fontSize:13,color:"#888"}}>{empLH?.name||"Direct Hire"} (auto)</div>}
+    </div>
+    <div style={{marginBottom:10}}><Label required={fieldRules.workOrder}>Work Order #</Label><Input value={form.workOrder} onChange={v=>setF("workOrder",v)} placeholder={fieldRules.workOrder?"Required":"Optional"}/>{errors.workOrder&&<div style={{fontSize:11,color:"#993C1D",marginTop:2}}>{errors.workOrder}</div>}</div>
+    <div style={{marginBottom:18}}><Label required={fieldRules.notes}>Notes</Label>
+      <textarea value={form.notes||""} onChange={e=>setF("notes",e.target.value)} rows={2} style={{width:"100%",borderRadius:9,border:"0.5px solid #ccc",background:"#fafafa",padding:"9px 10px",fontSize:13,resize:"none",boxSizing:"border-box"}}/>
+      {errors.notes&&<div style={{fontSize:11,color:"#993C1D",marginTop:2}}>{errors.notes}</div>}
+    </div>
+    <PrimaryBtn onClick={clockIn} disabled={gps.status!=="ready"} style={{width:"100%",borderRadius:12,padding:13,fontSize:14}}>
+      {gps.status==="ready"?`Clock In · ${tick.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"})}`:"Waiting for GPS…"}
+    </PrimaryBtn>
+  </div>;
+
+  return <div style={{padding:16}}>
+    {visibleEmps.map((emp,i)=>{
+      const active=entries.find(e=>e.empId===emp.id&&!e.stop);
+      return <div key={emp.id} style={{display:"flex",alignItems:"center",gap:12,padding:"13px 14px",borderRadius:12,border:"0.5px solid #e0e0e0",marginBottom:8,background:"#fff"}}>
+        <Avatar initials={emp.initials} idx={i}/>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontWeight:500,fontSize:14}}>{emp.name}</div>
+          <div style={{fontSize:11,color:"#888"}}>{teams.find(t=>t.id===emp.team)?.name||""}</div>
+          {active&&<div style={{fontSize:11,color:"#0F6E56",marginTop:2}}>● {fmt(active.start)}{active.clockedInBy?` · via ${active.clockedInBy}`:""}</div>}
+        </div>
+        {active
+          ?<button onClick={()=>clockOut(active.id)} disabled={gps.status!=="ready"} style={{padding:"7px 14px",borderRadius:8,border:"0.5px solid #D85A3044",background:"#D85A3010",color:"#993C1D",fontSize:13,fontWeight:500,cursor:gps.status==="ready"?"pointer":"not-allowed",opacity:gps.status==="ready"?1:.5}}>Clock Out</button>
+          :(actor.empId===emp.id||canClockOthers)&&<button onClick={()=>openForm(emp)} style={{padding:"7px 14px",borderRadius:8,border:"0.5px solid #1D9E7544",background:"#1D9E7510",color:"#0F6E56",fontSize:13,fontWeight:500,cursor:"pointer"}}>Clock In</button>}
+      </div>;
+    })}
+  </div>;
+}
+
+// ── Grid Timesheet ────────────────────────────────────────────
+function GridTimesheet({actor,entries,setEntries,farms,roles,teams,labour}){
+  const periods=getPayPeriods();
+  const [periodId,setPeriodId]=useState("lastWeek");
+  const [customFrom,setCustomFrom]=useState("");
+  const [customTo,setCustomTo]=useState("");
+  const [editCell,setEdit]=useState(null);
+  const [flash,setFlash]=useState({});
+  const canEdit=ROLE_LEVEL[actor.role]>=3;
+  const period=periods.find(p=>p.id===periodId);
+  const fromDate=periodId==="custom"&&customFrom?new Date(customFrom):period?.from;
+  const toDate=periodId==="custom"&&customTo?new Date(customTo+"T23:59:59"):period?.to;
+  const allVis=entries.filter(e=>{
+    if(actor.role==="worker") return e.empId===actor.empId;
+    if(actor.role==="team_lead") return INIT_EMPLOYEES.find(x=>x.id===e.empId)?.team===actor.teamId;
+    return true;
+  });
+  const shown=allVis.filter(e=>{
+    if(!fromDate||!toDate||periodId==="all") return true;
+    return e.start>=fromDate&&e.start<=toDate;
+  });
+  const rows=shown.map(e=>({...e,startStr:fmt(e.start),stopStr:e.stop?fmt(e.stop):"active"}));
+  const doneRows=shown.filter(e=>e.stop);
+  const totMins=doneRows.reduce((s,e)=>s+(e.durationMins||0),0);
+  const totBreak=doneRows.reduce((s,e)=>s+(e.breakMins||0),0);
+  const totPay=doneRows.reduce((s,e)=>s+(e.timePay||0),0);
+  const activeNow=allVis.filter(e=>!e.stop).length;
+  const GCOLS=[
+    {key:"empName",label:"Employee",w:110,edit:false},
+    {key:"labourHire",label:"Labour Hire",w:115,edit:true,type:"select",opts:labour.filter(l=>l.active).map(l=>l.name)},
+    {key:"farm",label:"Farm",w:115,edit:true,type:"select",opts:farms.filter(f=>f.active).map(f=>f.name)},
+    {key:"block",label:"Block",w:100,edit:true,type:"text"},
+    {key:"team",label:"Team",w:88,edit:true,type:"select",opts:teams.filter(t=>t.active).map(t=>t.name)},
+    {key:"role",label:"Role",w:88,edit:true,type:"select",opts:roles.filter(r=>r.active).map(r=>r.name)},
+    {key:"workOrder",label:"Work Order",w:88,edit:true,type:"text"},
+    {key:"startStr",label:"Start",w:60,edit:false},
+    {key:"stopStr",label:"Stop",w:60,edit:false},
+    {key:"durationMins",label:"Dur(m)",w:54,edit:false},
+    {key:"breakMins",label:"Brk(m)",w:54,edit:true,type:"number"},
+    {key:"timePay",label:"Pay($)",w:62,edit:true,type:"number"},
+    {key:"status",label:"Status",w:78,edit:true,type:"select",opts:["pending","approved","rejected"]},
+    {key:"deviceId",label:"Device",w:90,edit:false},
+    {key:"appVersion",label:"Ver",w:42,edit:false},
+    {key:"notes",label:"Notes",w:130,edit:true,type:"text"},
+  ];
+  function save(rowId,key,val){
+    setEntries(prev=>prev.map(e=>{
+      if(e.id!==rowId)return e;
+      const u={...e,[key]:key==="timePay"||key==="breakMins"?+val||0:val};
+      if(key==="breakMins") u.timePay=calcPay((u.durationMins||0)-(+val||0),u.payRate);
+      return u;
+    }));
+    setFlash(f=>({...f,[rowId]:true}));
+    setTimeout(()=>setFlash(f=>({...f,[rowId]:false})),900);
+  }
+  function exportCSV(){
+    const hdrs=["Employee","Labour Hire","Farm","Block","Team","Role","Work Order","Start","Stop","Duration(m)","Break(m)","Pay($)","Status","Device","Ver","GPS In","GPS Out","Clocked By","Approved By","Notes"];
+    const data=doneRows.map(e=>[e.empName,e.labourHire||"",e.farm,e.block,e.team,e.role,e.workOrder||"",e.start?.toISOString()||"",e.stop?.toISOString()||"",e.durationMins||"",e.breakMins||0,e.timePay||"",e.status,e.deviceId||"",e.appVersion||"",e.gpsIn?`${e.gpsIn.lat},${e.gpsIn.lng}`:"",e.gpsOut?`${e.gpsOut.lat},${e.gpsOut.lng}`:"",e.clockedInBy||"self",e.approvedBy||"",e.notes||""]);
+    const csv=[hdrs,...data].map(r=>r.map(v=>`"${String(v??"").replace(/"/g,'""')}"`).join(",")).join("\n");
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download=`rff_timesheet_${new Date().toISOString().slice(0,10)}.csv`;a.click();
+  }
+  const totalW=GCOLS.reduce((s,c)=>s+c.w,0);
+  return <div>
+    {ROLE_LEVEL[actor.role]>=2&&<div style={{display:"flex",gap:8,padding:"14px 14px 0",flexWrap:"wrap"}}>
+      <StatCard label="Active now" value={activeNow} color="blue"/>
+      <StatCard label="Total hours" value={durStr(totMins)} sub={`${doneRows.length} shifts`} color="green"/>
+      <StatCard label="Break time" value={durStr(totBreak)} color="amber"/>
+      <StatCard label="Total pay" value={`$${totPay.toFixed(0)}`} color="purple"/>
+    </div>}
+    <div style={{padding:"12px 14px 0"}}>
+      <div style={{fontSize:10,color:"#888",marginBottom:5,fontWeight:500,textTransform:"uppercase",letterSpacing:"0.04em"}}>Pay period</div>
+      <div style={{display:"flex",flexWrap:"wrap",gap:5,marginBottom:6}}>
+        {periods.map(p=><button key={p.id} onClick={()=>setPeriodId(p.id)} style={{padding:"4px 10px",borderRadius:12,border:`0.5px solid ${periodId===p.id?"#333":"#ddd"}`,background:periodId===p.id?"#f0f0f0":"transparent",fontSize:11,cursor:"pointer",fontWeight:periodId===p.id?500:400}}>{p.label}</button>)}
+      </div>
+      {periodId==="custom"&&<div style={{display:"flex",gap:8,marginBottom:8,alignItems:"center"}}>
+        <input type="date" value={customFrom} onChange={e=>setCustomFrom(e.target.value)} style={{padding:"5px 8px",borderRadius:7,border:"0.5px solid #ccc",background:"#fafafa",fontSize:11}}/>
+        <span style={{fontSize:11,color:"#888"}}>→</span>
+        <input type="date" value={customTo} onChange={e=>setCustomTo(e.target.value)} style={{padding:"5px 8px",borderRadius:7,border:"0.5px solid #ccc",background:"#fafafa",fontSize:11}}/>
+      </div>}
+      {periodId!=="all"&&periodId!=="custom"&&period?.from&&<div style={{fontSize:11,color:"#888",marginBottom:8}}>{fmtDate(period.from)} → {fmtDate(period.to)}</div>}
+    </div>
+    <div style={{display:"flex",alignItems:"center",gap:6,padding:"6px 14px 8px",flexWrap:"wrap"}}>
+      <div style={{fontSize:12,color:"#888"}}>{shown.length} records</div>
+      {canEdit&&<GhostBtn onClick={exportCSV} style={{marginLeft:"auto",fontSize:11,padding:"5px 12px"}}>⬇ Export CSV</GhostBtn>}
+    </div>
+    {canEdit&&<div style={{fontSize:11,color:"#888",padding:"0 14px 8px"}}>Click any cell to edit · auto-saves</div>}
+    <div style={{overflowX:"auto",borderTop:"0.5px solid #e0e0e0"}}>
+      <div style={{minWidth:totalW}}>
+        <div style={{display:"flex",background:"#f5f5f5",borderBottom:"0.5px solid #ddd",position:"sticky",top:0,zIndex:2}}>
+          {GCOLS.map(col=><div key={col.key} style={{width:col.w,minWidth:col.w,padding:"7px 8px",fontSize:10,fontWeight:500,color:"#888",borderRight:"0.5px solid #e0e0e0",flexShrink:0,textTransform:"uppercase",letterSpacing:"0.04em"}}>{col.label}</div>)}
+        </div>
+        {rows.length===0&&<div style={{padding:32,textAlign:"center",fontSize:13,color:"#888"}}>No entries for this period</div>}
+        {rows.map((row,ri)=><div key={row.id} style={{display:"flex",borderBottom:"0.5px solid #e0e0e0",background:flash[row.id]?"#1D9E7508":ri%2?"#fafafa":"#fff",transition:"background .5s"}}>
+          {GCOLS.map(col=>{
+            const isEdit=canEdit&&col.edit&&editCell?.r===row.id&&editCell?.k===col.key;
+            const val=row[col.key]??"";
+            return <div key={col.key} onClick={()=>canEdit&&col.edit&&setEdit({r:row.id,k:col.key})} style={{width:col.w,minWidth:col.w,padding:isEdit?"2px":"5px 8px",fontSize:12,borderRight:"0.5px solid #e0e0e0",flexShrink:0,cursor:canEdit&&col.edit?"cell":"default",color:col.key==="status"?(val==="approved"?"#0F6E56":val==="rejected"?"#993C1D":"#633806"):"#1a1a1a",fontWeight:col.key==="empName"?500:400}}>
+              {isEdit
+                ?col.type==="select"
+                  ?<select autoFocus value={val} onBlur={()=>setEdit(null)} onChange={e=>{save(row.id,col.key,e.target.value);setEdit(null);}} style={{width:"100%",height:"100%",border:"none",background:"#EEF6FF",fontSize:12,padding:"4px",outline:"2px solid #378ADD"}}>{col.opts.map(o=><option key={o}>{o}</option>)}</select>
+                  :<input autoFocus type={col.type||"text"} defaultValue={val} onBlur={e=>{save(row.id,col.key,e.target.value);setEdit(null);}} onKeyDown={e=>e.key==="Enter"&&e.target.blur()} style={{width:"100%",border:"none",background:"#EEF6FF",fontSize:12,padding:"4px 6px",outline:"2px solid #378ADD",boxSizing:"border-box"}}/>
+                :<span style={{display:"block",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                  {col.key==="status"&&<span style={{display:"inline-block",width:5,height:5,borderRadius:"50%",background:val==="approved"?"#1D9E75":val==="rejected"?"#D85A30":"#BA7517",marginRight:5,verticalAlign:"middle"}}/>}
+                  {String(val)}
+                </span>}
+            </div>;
+          })}
+        </div>)}
+      </div>
+    </div>
+    {shown.length>0&&<div style={{display:"flex",gap:16,padding:"8px 14px",fontSize:11,color:"#888",borderTop:"0.5px solid #e0e0e0",flexWrap:"wrap"}}>
+      <span>Hours: {durStr(shown.reduce((s,e)=>s+(e.durationMins||0),0))}</span>
+      <span>Breaks: {durStr(shown.reduce((s,e)=>s+(e.breakMins||0),0))}</span>
+      <span>Pay: ${shown.reduce((s,e)=>s+(e.timePay||0),0).toFixed(2)}</span>
+    </div>}
+  </div>;
+}
+
+// ── Reports Tab ───────────────────────────────────────────────
+const REPORT_VIEWS=[
+  {id:"employee",label:"By Employee",icon:"👤"},
+  {id:"farm",label:"By Farm",icon:"🌾"},
+  {id:"block",label:"By Block",icon:"▦"},
+  {id:"role",label:"By Work Role",icon:"🔧"},
+  {id:"labour",label:"By Labour Hire",icon:"🏢"},
+];
+const barColors=["#1D9E75","#378ADD","#7F77DD","#D85A30","#BA7517","#639922"];
+
+function ReportsTab({actor,entries,farms,blocks,roles,teams,labour}){
+  const [view,setView]=useState("employee");
+  const [periodId,setPeriodId]=useState("lastWeek");
+  const [customFrom,setCustomFrom]=useState("");
+  const [customTo,setCustomTo]=useState("");
+  const periods=getPayPeriods();
+  const period=periods.find(p=>p.id===periodId);
+  const fromDate=periodId==="custom"&&customFrom?new Date(customFrom):period?.from;
+  const toDate=periodId==="custom"&&customTo?new Date(customTo+"T23:59:59"):period?.to;
+  const scoped=entries.filter(e=>{
+    if(!e.stop) return false;
+    if(actor.role==="team_lead"){const emp=INIT_EMPLOYEES.find(x=>x.id===e.empId);if(emp?.team!==actor.teamId)return false;}
+    if(!fromDate||!toDate||periodId==="all") return true;
+    return e.start>=fromDate&&e.start<=toDate;
+  });
+  function aggregate(keyFn,labelFn){
+    const map={};
+    scoped.forEach(e=>{
+      const key=keyFn(e);if(!key)return;
+      if(!map[key])map[key]={label:labelFn(e,key),hours:0,pay:0,shifts:0};
+      map[key].hours+=(e.durationMins||0)/60;map[key].pay+=e.timePay||0;map[key].shifts+=1;
+    });
+    return Object.values(map).sort((a,b)=>b.pay-a.pay);
+  }
+  const rowsByView={
+    employee:aggregate(e=>e.empId,e=>e.empName),
+    farm:aggregate(e=>e.farmId,e=>e.farm),
+    block:aggregate(e=>e.blockId,e=>e.block),
+    role:aggregate(e=>e.roleId,e=>e.role),
+    labour:aggregate(e=>e.labourHireId,e=>e.labourHire||"Direct Hire"),
+  };
+  const rows=rowsByView[view]||[];
+  const maxPay=rows.reduce((m,r)=>Math.max(m,r.pay),0);
+  const maxHrs=rows.reduce((m,r)=>Math.max(m,r.hours),0);
+  const totPay=rows.reduce((s,r)=>s+r.pay,0);
+  const totHrs=rows.reduce((s,r)=>s+r.hours,0);
+  const totShifts=rows.reduce((s,r)=>s+r.shifts,0);
+  function exportCSV(){
+    const hdrs=["Group","Shifts","Hours","Pay ($)","Avg Pay/Shift ($)"];
+    const data=rows.map(r=>[r.label,r.shifts,r.hours.toFixed(2),r.pay.toFixed(2),r.shifts?(r.pay/r.shifts).toFixed(2):"0"]);
+    const csv=[hdrs,...data].map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(",")).join("\n");
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download=`rff_report_${view}_${new Date().toISOString().slice(0,10)}.csv`;a.click();
+  }
+  return <div>
+    <div style={{display:"flex",gap:8,padding:"14px 14px 0",flexWrap:"wrap"}}>
+      <StatCard label="Total shifts" value={totShifts} color="blue"/>
+      <StatCard label="Total hours" value={`${totHrs.toFixed(1)}h`} color="green"/>
+      <StatCard label="Total pay" value={`$${totPay.toFixed(0)}`} color="purple"/>
+      <StatCard label="Avg $/shift" value={totShifts?`$${(totPay/totShifts).toFixed(0)}`:"—"} color="amber"/>
+    </div>
+    <div style={{padding:"12px 14px 0"}}>
+      <div style={{fontSize:10,color:"#888",marginBottom:5,fontWeight:500,textTransform:"uppercase",letterSpacing:"0.04em"}}>Pay period</div>
+      <div style={{display:"flex",flexWrap:"wrap",gap:5,marginBottom:6}}>
+        {periods.map(p=><button key={p.id} onClick={()=>setPeriodId(p.id)} style={{padding:"4px 10px",borderRadius:12,border:`0.5px solid ${periodId===p.id?"#333":"#ddd"}`,background:periodId===p.id?"#f0f0f0":"transparent",fontSize:11,cursor:"pointer",fontWeight:periodId===p.id?500:400}}>{p.label}</button>)}
+      </div>
+      {periodId==="custom"&&<div style={{display:"flex",gap:8,marginBottom:8,alignItems:"center"}}>
+        <input type="date" value={customFrom} onChange={e=>setCustomFrom(e.target.value)} style={{padding:"5px 8px",borderRadius:7,border:"0.5px solid #ccc",fontSize:11}}/>
+        <span style={{fontSize:11,color:"#888"}}>→</span>
+        <input type="date" value={customTo} onChange={e=>setCustomTo(e.target.value)} style={{padding:"5px 8px",borderRadius:7,border:"0.5px solid #ccc",fontSize:11}}/>
+      </div>}
+      {periodId!=="all"&&periodId!=="custom"&&period?.from&&<div style={{fontSize:11,color:"#888",marginBottom:6}}>{fmtDate(period.from)} → {fmtDate(period.to)}</div>}
+    </div>
+    <div style={{display:"flex",overflowX:"auto",borderBottom:"0.5px solid #e0e0e0",borderTop:"0.5px solid #e0e0e0",background:"#f5f5f5",margin:"8px 0 0"}}>
+      {REPORT_VIEWS.map(v=><button key={v.id} onClick={()=>setView(v.id)} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:2,padding:"8px 14px",border:"none",background:"transparent",fontSize:10,cursor:"pointer",fontWeight:view===v.id?500:400,color:view===v.id?"#1a1a1a":"#888",borderBottom:view===v.id?"2px solid #1a1a1a":"2px solid transparent",whiteSpace:"nowrap"}}>
+        <span style={{fontSize:14}}>{v.icon}</span>{v.label}
+      </button>)}
+    </div>
+    {rows.length===0?<div style={{padding:32,textAlign:"center",fontSize:13,color:"#888"}}>No completed shifts in this period</div>:<>
+      <div style={{padding:"16px 14px 8px"}}>
+        <div style={{fontSize:11,fontWeight:500,color:"#888",marginBottom:10,textTransform:"uppercase",letterSpacing:"0.04em"}}>Pay breakdown</div>
+        {rows.map((r,i)=><div key={r.label} style={{display:"flex",alignItems:"center",gap:10,marginBottom:8}}>
+          <div style={{width:110,fontSize:12,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flexShrink:0}}>{r.label}</div>
+          <div style={{flex:1}}>
+            <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:2}}>
+              <div style={{flex:1,height:16,background:"#f0f0f0",borderRadius:4,overflow:"hidden"}}>
+                <div style={{width:`${maxPay>0?(r.pay/maxPay*100):0}%`,height:"100%",background:barColors[i%barColors.length],borderRadius:4,transition:"width .5s",display:"flex",alignItems:"center",paddingLeft:4}}>
+                  {r.pay/maxPay>0.15&&<span style={{fontSize:10,color:"#fff",fontWeight:500}}>${r.pay.toFixed(0)}</span>}
+                </div>
+              </div>
+              {r.pay/maxPay<=0.15&&<span style={{fontSize:11,color:"#888",minWidth:36}}>${r.pay.toFixed(0)}</span>}
+            </div>
+            <div style={{fontSize:10,color:"#888"}}>{r.hours.toFixed(1)}h · {r.shifts} shift{r.shifts!==1?"s":""}</div>
+          </div>
+        </div>)}
+      </div>
+      <div style={{padding:"4px 14px 12px"}}>
+        <div style={{fontSize:11,fontWeight:500,color:"#888",marginBottom:10,textTransform:"uppercase",letterSpacing:"0.04em"}}>Hours breakdown</div>
+        {rows.map((r,i)=><div key={r.label} style={{display:"flex",alignItems:"center",gap:10,marginBottom:8}}>
+          <div style={{width:110,fontSize:12,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flexShrink:0}}>{r.label}</div>
+          <div style={{flex:1,display:"flex",alignItems:"center",gap:6}}>
+            <div style={{flex:1,height:12,background:"#f0f0f0",borderRadius:4,overflow:"hidden"}}>
+              <div style={{width:`${maxHrs>0?(r.hours/maxHrs*100):0}%`,height:"100%",background:barColors[i%barColors.length]+"99",borderRadius:4}}/>
+            </div>
+            <span style={{fontSize:11,color:"#888",minWidth:36}}>{r.hours.toFixed(1)}h</span>
+          </div>
+        </div>)}
+      </div>
+      <div style={{borderTop:"0.5px solid #e0e0e0",overflowX:"auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 14px 6px"}}>
+          <div style={{fontSize:11,color:"#888"}}>{rows.length} groups · {scoped.length} shifts</div>
+          <GhostBtn onClick={exportCSV} small style={{fontSize:11,padding:"4px 10px"}}>⬇ Export CSV</GhostBtn>
+        </div>
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:12,minWidth:380}}>
+          <thead><tr style={{background:"#f5f5f5"}}>
+            {["Group","Shifts","Hours","Pay ($)","Avg $/shift","Share"].map(h=><th key={h} style={{padding:"6px 10px",textAlign:h==="Group"?"left":"right",fontWeight:500,fontSize:10,color:"#888",borderBottom:"0.5px solid #ddd",textTransform:"uppercase",letterSpacing:"0.04em",whiteSpace:"nowrap"}}>{h}</th>)}
+          </tr></thead>
+          <tbody>
+            {rows.map((r,i)=><tr key={r.label} style={{background:i%2?"#fafafa":"#fff",borderBottom:"0.5px solid #e0e0e0"}}>
+              <td style={{padding:"8px 10px",fontWeight:500}}>{r.label}</td>
+              <td style={{padding:"8px 10px",textAlign:"right"}}>{r.shifts}</td>
+              <td style={{padding:"8px 10px",textAlign:"right"}}>{r.hours.toFixed(2)}</td>
+              <td style={{padding:"8px 10px",textAlign:"right",fontWeight:500}}>${r.pay.toFixed(2)}</td>
+              <td style={{padding:"8px 10px",textAlign:"right"}}>${r.shifts?(r.pay/r.shifts).toFixed(2):"0.00"}</td>
+              <td style={{padding:"8px 10px",minWidth:80}}>
+                <div style={{height:8,background:"#f0f0f0",borderRadius:4,overflow:"hidden"}}>
+                  <div style={{width:`${totPay>0?(r.pay/totPay*100):0}%`,height:"100%",background:barColors[i%barColors.length],borderRadius:4}}/>
+                </div>
+              </td>
+            </tr>)}
+            <tr style={{background:"#f5f5f5",borderTop:"0.5px solid #ddd"}}>
+              <td style={{padding:"8px 10px",fontWeight:500,fontSize:11,color:"#888"}}>TOTAL</td>
+              <td style={{padding:"8px 10px",textAlign:"right",fontWeight:500}}>{totShifts}</td>
+              <td style={{padding:"8px 10px",textAlign:"right",fontWeight:500}}>{totHrs.toFixed(2)}</td>
+              <td style={{padding:"8px 10px",textAlign:"right",fontWeight:500}}>${totPay.toFixed(2)}</td>
+              <td style={{padding:"8px 10px",textAlign:"right",fontWeight:500}}>${totShifts?(totPay/totShifts).toFixed(2):"0.00"}</td>
+              <td></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </>}
+  </div>;
+}
+
+// ── Staff Grid ────────────────────────────────────────────────
+function StaffTab({actor,employees,setEmployees,users,setUsers,teams,labour}){
+  const [editingId,setEditingId]=useState(null);
+  const [form,setForm]=useState({});
+  const [qrEmpId,setQrEmpId]=useState(null);
+  const canEdit=ROLE_LEVEL[actor.role]>=3;
+  function setF(k,v){setForm(f=>({...f,[k]:v}));}
+  function openEdit(emp){setForm({...emp});setEditingId(emp.id);}
+  function cancel(){setEditingId(null);setForm({});}
+  function saveEdit(){
+    setEmployees(prev=>prev.map(e=>e.id===form.id?{...form}:e));
+    if(form.userId) setUsers(prev=>prev.map(u=>u.id===form.userId?{...u,role:form.role,name:form.name,initials:form.initials}:u));
+    cancel();
+  }
+  const SCOLS=[{key:"name",label:"Name",w:120},{key:"id",label:"Emp ID",w:80},{key:"role",label:"Role",w:95},{key:"mobile",label:"Mobile",w:115},{key:"email",label:"Email",w:148},{key:"dob",label:"DOB",w:90},{key:"contract",label:"Contract",w:78},{key:"pay",label:"$/hr",w:50},{key:"labourHire",label:"Labour Hire",w:130},{key:"team",label:"Team",w:100},{key:"active",label:"Active",w:52}];
+  const rows=employees.map(e=>({...e,labourHire:labour.find(l=>l.id===e.labourHireId)?.name||"",team:teams.find(t=>t.id===e.team)?.name||""}));
+  const totalW=SCOLS.reduce((s,c)=>s+c.w,0)+110;
+  const qrUser=users.find(u=>u.empId===qrEmpId);
+  if(!canEdit) return <div style={{padding:32,textAlign:"center",color:"#888",fontSize:13}}>Managers and above can view staff records.</div>;
+  return <div>
+    <div style={{padding:"12px 14px 8px",fontSize:12,color:"#888"}}>Click Edit on any row · {employees.length} staff</div>
+    <div style={{overflowX:"auto",borderTop:"0.5px solid #e0e0e0"}}>
+      <table style={{borderCollapse:"collapse",fontSize:12,minWidth:totalW,width:"100%"}}>
+        <thead><tr style={{background:"#f5f5f5"}}>
+          {SCOLS.map(c=><th key={c.key} style={{width:c.w,padding:"7px 8px",textAlign:"left",fontWeight:500,fontSize:10,color:"#888",borderBottom:"0.5px solid #ddd",borderRight:"0.5px solid #e0e0e0",textTransform:"uppercase",letterSpacing:"0.04em",whiteSpace:"nowrap"}}>{c.label}</th>)}
+          <th style={{padding:"7px 8px",fontSize:10,fontWeight:500,color:"#888",borderBottom:"0.5px solid #ddd",textTransform:"uppercase",letterSpacing:"0.04em",width:110}}>Actions</th>
+        </tr></thead>
+        <tbody>
+          {rows.map((row,ri)=><React.Fragment key={row.id}>
+            <tr style={{background:editingId===row.id?"#EEF6FF":ri%2?"#fafafa":"#fff",borderBottom:"0.5px solid #e0e0e0"}}>
+              {SCOLS.map(c=><td key={c.key} style={{padding:"8px 8px",borderRight:"0.5px solid #e0e0e0",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:c.w,fontWeight:c.key==="name"?500:400}}>
+                {c.key==="role"?<Chip color={ROLE_COLORS[row.role]||"gray"}>{String(row.role).replace("_"," ")}</Chip>
+                :c.key==="active"?<span style={{color:row.active?"#0F6E56":"#993C1D"}}>{row.active?"●":"○"}</span>
+                :String(row[c.key]??"")}
+              </td>)}
+              <td style={{padding:"6px 8px",whiteSpace:"nowrap"}}>
+                {editingId===row.id
+                  ?<><button onClick={saveEdit} style={{background:"none",border:"none",color:"#0F6E56",cursor:"pointer",fontSize:12,marginRight:6,fontWeight:500}}>Save</button><button onClick={cancel} style={{background:"none",border:"none",color:"#888",cursor:"pointer",fontSize:12}}>Cancel</button></>
+                  :<><button onClick={()=>openEdit(employees.find(e=>e.id===row.id))} style={{background:"none",border:"none",color:"#378ADD",cursor:"pointer",fontSize:12,marginRight:6}}>Edit</button><button onClick={()=>setQrEmpId(row.id)} style={{background:"none",border:"none",color:"#7F77DD",cursor:"pointer",fontSize:12}}>▦ QR</button></>}
+              </td>
+            </tr>
+            {editingId===row.id&&<tr key={row.id+"edit"} style={{background:"#EEF6FF",borderBottom:"0.5px solid #378ADD44"}}>
+              <td colSpan={99} style={{padding:"14px 16px"}}>
+                <div style={{display:"flex",flexWrap:"wrap",gap:"10px 16px",alignItems:"flex-end"}}>
+                  {[{k:"name",lbl:"Full name",wide:true,onChange:v=>{setF("name",v);setF("initials",v.split(" ").map(w=>w[0]).join("").slice(0,2).toUpperCase());}},{k:"id",lbl:"Emp ID",readOnly:true},{k:"mobile",lbl:"Mobile"},{k:"email",lbl:"Email",wide:true},{k:"dob",lbl:"DOB"},{k:"pay",lbl:"Pay ($/hr)",num:true}].map(f=><div key={f.k} style={{minWidth:f.wide?180:120,flex:f.wide?"1 1 180px":"0 0 auto"}}>
+                    <div style={{fontSize:10,fontWeight:500,color:"#185FA5",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.04em"}}>{f.lbl}</div>
+                    <input value={form[f.k]||""} readOnly={f.readOnly} type={f.num?"number":"text"} onChange={e=>(f.onChange||(v=>setF(f.k,f.num?+v:v)))(e.target.value)} style={{padding:"6px 8px",borderRadius:7,border:"0.5px solid #378ADD88",background:f.readOnly?"#f5f5f5":"#fff",fontSize:12,width:"100%",boxSizing:"border-box",opacity:f.readOnly?.6:1}}/>
+                  </div>)}
+                  {[{k:"contract",lbl:"Contract",opts:["Casual","Part-time","Full-time","Contractor"].map(v=>({value:v,label:v}))},{k:"role",lbl:"App role",opts:["worker","team_lead","manager","admin"].map(r=>({value:r,label:r.replace("_"," ")}))},{k:"labourHireId",lbl:"Labour hire",opts:labour.filter(l=>l.active).map(l=>({value:l.id,label:l.name}))},{k:"team",lbl:"Team",opts:teams.filter(t=>t.active).map(t=>({value:t.id,label:t.name}))}].map(f=><div key={f.k} style={{minWidth:140,flex:"0 0 auto"}}>
+                    <div style={{fontSize:10,fontWeight:500,color:"#185FA5",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.04em"}}>{f.lbl}</div>
+                    <select value={form[f.k]||""} onChange={e=>setF(f.k,e.target.value)} style={{padding:"6px 8px",borderRadius:7,border:"0.5px solid #378ADD88",background:"#fff",fontSize:12,width:"100%"}}>
+                      <option value="">— select —</option>
+                      {f.opts.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}
+                    </select>
+                  </div>)}
+                  <div style={{minWidth:120}}><div style={{fontSize:10,fontWeight:500,color:"#185FA5",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.04em"}}>Status</div><Toggle value={!!form.active} onChange={v=>setF("active",v)} label={form.active?"Active":"Inactive"}/></div>
+                </div>
+              </td>
+            </tr>}
+          </React.Fragment>)}
+        </tbody>
+      </table>
+    </div>
+    {qrUser&&<div style={{margin:"12px 14px",padding:16,background:"#fff",border:"0.5px solid #e0e0e0",borderRadius:12}}>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}}>
+        <div style={{fontWeight:500,fontSize:14}}>QR & Magic Link — {qrUser.name}</div>
+        <button onClick={()=>setQrEmpId(null)} style={{background:"none",border:"none",fontSize:18,cursor:"pointer",color:"#888"}}>×</button>
+      </div>
+      <div style={{display:"flex",gap:20,alignItems:"flex-start",flexWrap:"wrap"}}>
+        <div style={{textAlign:"center"}}><QRDisplay value={qrUser.qr} size={120}/><div style={{fontSize:11,color:"#888",marginTop:6}}>Scan to log in</div><div style={{fontFamily:"monospace",fontSize:10,color:"#888"}}>{qrUser.qr}</div></div>
+        <div style={{flex:1,minWidth:180}}>
+          <div style={{fontSize:11,fontWeight:500,color:"#888",marginBottom:4,textTransform:"uppercase",letterSpacing:"0.04em"}}>Magic link token</div>
+          <div style={{fontFamily:"monospace",fontSize:11,padding:"8px 10px",background:"#f5f5f5",borderRadius:8,border:"0.5px solid #ddd",wordBreak:"break-all",marginBottom:6}}>{qrUser.magicToken}</div>
+          <div style={{fontSize:11,color:"#378ADD",wordBreak:"break-all"}}>https://app.rff.com.au/auth?token={qrUser.magicToken}</div>
+        </div>
+      </div>
+    </div>}
+  </div>;
+}
+
+// ── Inline row editor ─────────────────────────────────────────
+function InlineEditor({fields,form,setF,onSave,onCancel,farms}){
+  return <tr style={{background:"#EEF6FF"}}>
+    <td colSpan={99} style={{padding:"12px 14px",borderBottom:"0.5px solid #378ADD44"}}>
+      <div style={{display:"flex",flexWrap:"wrap",gap:"10px 16px",alignItems:"flex-end"}}>
+        {fields.map(f=><div key={f.key} style={{minWidth:f.wide?200:130,flex:f.wide?"1 1 200px":"0 0 auto"}}>
+          <div style={{fontSize:10,fontWeight:500,color:"#185FA5",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.04em"}}>{f.label}{f.req&&<span style={{color:"#D85A30"}}> *</span>}</div>
+          {f.type==="select"
+            ?<select value={form[f.key]||""} onChange={e=>setF(f.key,e.target.value)} style={{padding:"6px 8px",borderRadius:7,border:"0.5px solid #378ADD88",background:"#fff",fontSize:12,width:"100%"}}>
+              <option value="">— select —</option>
+              {f.opts.map(o=><option key={o.value??o} value={o.value??o}>{o.label??o}</option>)}
+            </select>
+            :f.type==="toggle"
+            ?<div style={{paddingTop:4}}><Toggle value={!!form[f.key]} onChange={v=>setF(f.key,v)} label={form[f.key]?"Active":"Inactive"}/></div>
+            :<input value={form[f.key]||""} onChange={e=>setF(f.key,f.num?+e.target.value:e.target.value)} type={f.num?"number":"text"} placeholder={f.placeholder||""} style={{padding:"6px 8px",borderRadius:7,border:"0.5px solid #378ADD88",background:"#fff",fontSize:12,width:"100%",boxSizing:"border-box"}}/>}
+        </div>)}
+        <div style={{display:"flex",gap:8,paddingBottom:1}}>
+          <PrimaryBtn onClick={onSave} style={{padding:"7px 18px",fontSize:12}}>Save</PrimaryBtn>
+          <GhostBtn onClick={onCancel} style={{padding:"7px 12px",fontSize:12}}>Cancel</GhostBtn>
+        </div>
+      </div>
+    </td>
+  </tr>;
+}
+
+// ── Admin Tab ─────────────────────────────────────────────────
+function AdminTab({actor,farms,setFarms,blocks,setBlocks,roles,setRoles,teams,setTeams,labour,setLabour,fieldRules,setFieldRules}){
+  const [section,setSection]=useState("fields");
+  const [editing,setEditing]=useState(null);
+  const [form,setForm]=useState({});
+  function setF(k,v){setForm(f=>({...f,[k]:v}));}
+  function uid(){return Math.random().toString(36).slice(2,10);}
+  const sections=[{id:"fields",label:"Field Rules",icon:"⚙"},{id:"farms",label:"Farms",icon:"🌾"},{id:"blocks",label:"Blocks",icon:"▦"},{id:"roles",label:"Work Roles",icon:"🔧"},{id:"teams",label:"Teams",icon:"👥"},{id:"labour",label:"Labour Hire",icon:"🏢"}];
+  function startAdd(type){setForm({active:true});setEditing({type,id:"new"});}
+  function startEdit(type,item){setForm({...item});setEditing({type,id:item.id});}
+  function cancel(){setEditing(null);setForm({});}
+  function save(){
+    const {type,id}=editing,isNew=id==="new";
+    const entry={...form,id:isNew?uid():id};
+    const upd=p=>isNew?[...p,entry]:p.map(x=>x.id===id?entry:x);
+    if(type==="farms")setFarms(upd);if(type==="blocks")setBlocks(upd);
+    if(type==="roles")setRoles(upd);if(type==="teams")setTeams(upd);
+    if(type==="labour")setLabour(upd);cancel();
+  }
+  function tog(type,id){
+    const fn=p=>p.map(x=>x.id===id?{...x,active:!x.active}:x);
+    if(type==="farms")setFarms(fn);if(type==="blocks")setBlocks(fn);
+    if(type==="roles")setRoles(fn);if(type==="teams")setTeams(fn);
+    if(type==="labour")setLabour(fn);
+  }
+  const fieldDefs={
+    farms:[{key:"name",label:"Farm name",req:true,wide:true},{key:"address",label:"Address",wide:true},{key:"lat",label:"Latitude",num:true},{key:"lng",label:"Longitude",num:true},{key:"geofence",label:"Geofence (m)",num:true,placeholder:"500"},{key:"tz",label:"Timezone",placeholder:"Australia/Melbourne"},{key:"active",label:"Status",type:"toggle"}],
+    blocks:[{key:"name",label:"Block name",req:true,wide:true},{key:"farmId",label:"Farm",req:true,type:"select",opts:farms.filter(f=>f.active).map(f=>({value:f.id,label:f.name}))},{key:"active",label:"Status",type:"toggle"}],
+    roles:[{key:"name",label:"Role name",req:true,wide:true},{key:"desc",label:"Description",wide:true},{key:"active",label:"Status",type:"toggle"}],
+    teams:[{key:"name",label:"Team name",req:true,wide:true},{key:"farmId",label:"Farm",type:"select",opts:farms.filter(f=>f.active).map(f=>({value:f.id,label:f.name}))},{key:"active",label:"Status",type:"toggle"}],
+    labour:[{key:"name",label:"Company name",req:true,wide:true},{key:"abn",label:"ABN"},{key:"contact",label:"Contact email",wide:true},{key:"active",label:"Status",type:"toggle"}],
+  };
+  function renderTable(type,items,cols){
+    const isAdding=editing?.type===type&&editing?.id==="new";
+    return <div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 14px 8px"}}>
+        <div style={{fontSize:12,color:"#888"}}>{items.length} records</div>
+        <PrimaryBtn onClick={()=>{cancel();startAdd(type);}} style={{padding:"6px 14px",fontSize:12}}>+ Add</PrimaryBtn>
+      </div>
+      <div style={{overflowX:"auto",borderTop:"0.5px solid #e0e0e0"}}>
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:12,minWidth:400}}>
+          <thead><tr style={{background:"#f5f5f5"}}>
+            {cols.map(c=><th key={c.key} style={{padding:"7px 10px",textAlign:"left",fontWeight:500,fontSize:10,color:"#888",borderBottom:"0.5px solid #ddd",textTransform:"uppercase",letterSpacing:"0.04em",whiteSpace:"nowrap"}}>{c.label}</th>)}
+            <th style={{padding:"7px 10px",width:140}}></th>
+          </tr></thead>
+          <tbody>
+            {isAdding&&<InlineEditor fields={fieldDefs[type]} form={form} setF={setF} onSave={save} onCancel={cancel} farms={farms}/>}
+            {items.map((item,i)=><React.Fragment key={item.id}>
+              {editing?.type===type&&editing?.id===item.id
+                ?<InlineEditor fields={fieldDefs[type]} form={form} setF={setF} onSave={save} onCancel={cancel} farms={farms}/>
+                :<tr style={{background:i%2?"#fafafa":"#fff",borderBottom:"0.5px solid #e0e0e0"}}>
+                  {cols.map(c=><td key={c.key} style={{padding:"8px 10px",whiteSpace:"nowrap",overflow:"hidden",maxWidth:180,textOverflow:"ellipsis"}}>
+                    {c.key==="active"?<span style={{color:item.active?"#0F6E56":"#993C1D",fontSize:11,fontWeight:500}}>{item.active?"● Active":"○ Inactive"}</span>
+                    :c.key==="farmId"?farms.find(f=>f.id===item.farmId)?.name||"—"
+                    :String(item[c.key]??"")}
+                  </td>)}
+                  <td style={{padding:"6px 10px",textAlign:"right",whiteSpace:"nowrap"}}>
+                    <button onClick={()=>{cancel();startEdit(type,item);}} style={{background:"none",border:"none",color:"#378ADD",cursor:"pointer",fontSize:12,marginRight:8}}>Edit</button>
+                    <button onClick={()=>tog(type,item.id)} style={{background:"none",border:"none",color:item.active?"#993C1D":"#0F6E56",cursor:"pointer",fontSize:12}}>{item.active?"Deactivate":"Activate"}</button>
+                  </td>
+                </tr>}
+            </React.Fragment>)}
+          </tbody>
+        </table>
+      </div>
+    </div>;
+  }
+  return <div>
+    <div style={{display:"flex",overflowX:"auto",borderBottom:"0.5px solid #e0e0e0",background:"#f5f5f5"}}>
+      {sections.map(s=><button key={s.id} onClick={()=>{setSection(s.id);cancel();}} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:2,padding:"10px 14px",border:"none",background:"transparent",fontSize:10,cursor:"pointer",fontWeight:section===s.id?500:400,color:section===s.id?"#1a1a1a":"#888",borderBottom:section===s.id?"2px solid #1a1a1a":"2px solid transparent",whiteSpace:"nowrap"}}>
+        <span style={{fontSize:15}}>{s.icon}</span>{s.label}
+      </button>)}
+    </div>
+    {section==="fields"&&<div style={{padding:16}}>
+      <div style={{fontSize:13,color:"#666",marginBottom:14,lineHeight:1.5}}>Choose which clock-in fields are mandatory. Farm and Work Role are always required.</div>
+      <table style={{width:"100%",borderCollapse:"collapse",fontSize:13}}>
+        <thead><tr style={{background:"#f5f5f5"}}>
+          {["Field","Description","Required",""].map(h=><th key={h} style={{padding:"7px 12px",textAlign:h==="Required"?"center":"left",fontWeight:500,fontSize:10,color:"#888",borderBottom:"0.5px solid #ddd",textTransform:"uppercase",letterSpacing:"0.04em"}}>{h}</th>)}
+        </tr></thead>
+        <tbody>
+          {[{key:"block",label:"Block",desc:"Which block / area of the farm"},{key:"team",label:"Team",desc:"Which team the shift belongs to"},{key:"workOrder",label:"Work Order #",desc:"Work order number for costing"},{key:"notes",label:"Notes",desc:"Free-text shift notes"},{key:"labourHireOverride",label:"Labour Hire override",desc:"Allow overriding labour hire at clock-in"}].map((f,i)=><tr key={f.key} style={{background:i%2?"#fafafa":"#fff",borderBottom:"0.5px solid #e0e0e0"}}>
+            <td style={{padding:"9px 12px",fontWeight:500}}>{f.label}</td>
+            <td style={{padding:"9px 12px",color:"#888",fontSize:12}}>{f.desc}</td>
+            <td style={{padding:"9px 12px",textAlign:"center"}}><Chip color={fieldRules[f.key]?"red":"gray"}>{fieldRules[f.key]?"Required":"Optional"}</Chip></td>
+            <td style={{padding:"6px 12px",textAlign:"right"}}><button onClick={()=>setFieldRules(r=>({...r,[f.key]:!r[f.key]}))} style={{background:"none",border:"none",color:fieldRules[f.key]?"#993C1D":"#0F6E56",cursor:"pointer",fontSize:12}}>{fieldRules[f.key]?"Make optional":"Make required"}</button></td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>}
+    {section==="farms"  &&renderTable("farms",  farms,  [{key:"name",label:"Name"},{key:"address",label:"Address"},{key:"geofence",label:"Geofence(m)"},{key:"active",label:"Status"}])}
+    {section==="blocks" &&renderTable("blocks", blocks, [{key:"name",label:"Name"},{key:"farmId",label:"Farm"},{key:"active",label:"Status"}])}
+    {section==="roles"  &&renderTable("roles",  roles,  [{key:"name",label:"Name"},{key:"desc",label:"Description"},{key:"active",label:"Status"}])}
+    {section==="teams"  &&renderTable("teams",  teams,  [{key:"name",label:"Name"},{key:"farmId",label:"Farm"},{key:"active",label:"Status"}])}
+    {section==="labour" &&renderTable("labour", labour, [{key:"name",label:"Company"},{key:"abn",label:"ABN"},{key:"contact",label:"Contact"},{key:"active",label:"Status"}])}
+  </div>;
+}
+
+// ── Root ──────────────────────────────────────────────────────
+function App(){
+  const [actor,setActor]=useState(null);
+  const [tab,setTab]=useState("clock");
+  const [entries,setEntries]=useState([]);
+  const [farms,setFarms]=useState(INIT_FARMS);
+  const [blocks,setBlocks]=useState(INIT_BLOCKS);
+  const [roles,setRoles]=useState(INIT_ROLES);
+  const [teams,setTeams]=useState(INIT_TEAMS);
+  const [labour,setLabour]=useState(INIT_LABOUR);
+  const [employees,setEmployees]=useState(INIT_EMPLOYEES);
+  const [users,setUsers]=useState(INIT_USERS);
+  const [fieldRules,setFieldRules]=useState(INIT_FIELD_RULES);
+  const gps=useGPS();
+  useEffect(()=>{if(actor)gps.acquire();},[actor]);
+
+  if(!actor) return <div style={{maxWidth:430,margin:"0 auto",background:"#fff",minHeight:"100vh"}}><Login onLogin={u=>{setActor(u);setTab("clock");}} users={users} employees={employees}/></div>;
+
+  const activeCount=entries.filter(e=>!e.stop).length;
+  const allTabs=[
+    {id:"clock",label:"Clock In/Out",minRole:1},
+    {id:"timesheet",label:`Timesheet${activeCount?` · ${activeCount}`:""}`,minRole:1},
+    {id:"reports",label:"Reports",minRole:2},
+    {id:"staff",label:"Staff",minRole:3},
+    {id:"admin",label:"Admin",minRole:4},
+  ];
+  const tabs=allTabs.filter(t=>ROLE_LEVEL[actor.role]>=t.minRole);
+
+  return <div style={{maxWidth:430,margin:"0 auto",background:"#fff",minHeight:"100vh",borderLeft:"0.5px solid #e0e0e0",borderRight:"0.5px solid #e0e0e0"}}>
+    <div style={{padding:"13px 16px 11px",borderBottom:"0.5px solid #e0e0e0",display:"flex",alignItems:"center",gap:10,position:"sticky",top:0,background:"#fff",zIndex:10}}>
+      <div style={{flex:1}}>
+        <div style={{fontSize:16,fontWeight:500,letterSpacing:"-0.3px"}}>{APP_NAME}</div>
+        <div style={{fontSize:10,color:"#999",fontFamily:"monospace",marginTop:1}}>v{APP_VERSION} · {DEVICE_ID}</div>
+      </div>
+      <div style={{display:"flex",alignItems:"center",gap:8}}>
+        <Avatar initials={actor.initials} idx={INIT_USERS.indexOf(users.find(u=>u.id===actor.id)||INIT_USERS[0])} size={30}/>
+        <div><div style={{fontSize:12,fontWeight:500}}>{actor.name}</div><Chip color={ROLE_COLORS[actor.role]}>{actor.role.replace("_"," ")}</Chip></div>
+        <button onClick={()=>setActor(null)} style={{background:"none",border:"none",color:"#888",cursor:"pointer",fontSize:18,padding:"2px 4px",marginLeft:2}}>↩</button>
+      </div>
+    </div>
+    <GPSBanner gps={gps} onRetry={gps.acquire}/>
+    <div style={{display:"flex",borderBottom:"0.5px solid #e0e0e0",background:"#f5f5f5",position:"sticky",top:54,zIndex:9}}>
+      {tabs.map(t=><button key={t.id} onClick={()=>setTab(t.id)} style={{flex:1,padding:"10px 4px 9px",border:"none",background:"transparent",fontSize:11,fontWeight:tab===t.id?500:400,color:tab===t.id?"#1a1a1a":"#888",borderBottom:tab===t.id?"2px solid #1a1a1a":"2px solid transparent",cursor:"pointer"}}>{t.label}</button>)}
+    </div>
+    <div style={{background:"#f8f8f8",minHeight:480}}>
+      {tab==="clock"     &&<ClockTab     actor={actor} entries={entries} setEntries={setEntries} gps={gps} retryGps={gps.acquire} farms={farms} blocks={blocks} roles={roles} teams={teams} labour={labour} employees={employees} fieldRules={fieldRules}/>}
+      {tab==="timesheet" &&<GridTimesheet actor={actor} entries={entries} setEntries={setEntries} farms={farms} roles={roles} teams={teams} labour={labour}/>}
+      {tab==="reports"   &&<ReportsTab   actor={actor} entries={entries} farms={farms} blocks={blocks} roles={roles} teams={teams} labour={labour}/>}
+      {tab==="staff"     &&<StaffTab     actor={actor} employees={employees} setEmployees={setEmployees} users={users} setUsers={setUsers} teams={teams} labour={labour}/>}
+      {tab==="admin"     &&<AdminTab     actor={actor} farms={farms} setFarms={setFarms} blocks={blocks} setBlocks={setBlocks} roles={roles} setRoles={setRoles} teams={teams} setTeams={setTeams} labour={labour} setLabour={setLabour} fieldRules={fieldRules} setFieldRules={setFieldRules}/>}
+    </div>
+  </div>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+</body>
+</html>
